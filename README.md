@@ -77,6 +77,9 @@ cd clipse
 pythonw clipse.py          # runs in the background (tray icon)
 ```
 
+**Desktop shortcut (optional):** run `python install_shortcut.py` once —
+it creates a ClipSage icon on your desktop, ready to double-click.
+
 Copy things as usual. When you need something you copied earlier, press
 **Ctrl + `** (control + backtick), type a few characters to filter, arrow to
 the item, press `Enter`.
