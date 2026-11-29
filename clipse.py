@@ -36,7 +36,7 @@ except ImportError:  # python installed without Tcl/Tk
     messagebox = None
 
 APP_NAME = "ClipSage"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 # ------------------------------------------------------------------- config --
 HOTKEY_MODS = ("ctrl",)         # default hotkey modifiers ("win"/"ctrl"/"alt"/"shift")
@@ -93,6 +93,11 @@ NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
 HWND_MESSAGE = W.HWND(-3)
 SW_SHOW = 5
+
+MF_STRING, MF_SEPARATOR = 0x0000, 0x0800
+TPM_RETURNCMD, TPM_RIGHTBUTTON = 0x0100, 0x0002
+WM_CONTEXTMENU = 0x007B
+MENU_OPEN, MENU_HOTKEY, MENU_CLEAR, MENU_EXIT = 1, 2, 3, 4
 
 VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU = 0x5B, 0x5C, 0x10, 0x11, 0x12
 KEYEVENTF_KEYUP = 0x0002
@@ -323,6 +328,14 @@ def _set_sigs():
                                      ctypes.c_void_p, ctypes.POINTER(BITMAPINFOHEADER), W.UINT]
     gdi32.CreateDIBitmap.restype = W.HANDLE
     gdi32.DeleteObject.argtypes = [W.HGDIOBJ]
+
+    user32.CreatePopupMenu.restype = W.HMENU
+    user32.AppendMenuW.argtypes = [W.HMENU, W.UINT, ctypes.c_void_p, W.LPCWSTR]
+    user32.TrackPopupMenu.argtypes = [W.HMENU, W.UINT, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, W.HWND, ctypes.c_void_p]
+    user32.TrackPopupMenu.restype = ctypes.c_int
+    user32.DestroyMenu.argtypes = [W.HMENU]
+    user32.DestroyMenu.restype = W.BOOL
 
 
 _set_sigs()
@@ -733,8 +746,8 @@ class TrayThread(threading.Thread):
             if msg == WM_TRAY:
                 if lparam in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
                     self.events.put(("tray_click",))
-                elif lparam == WM_RBUTTONUP:
-                    self.events.put(("tray_menu",))
+                elif lparam in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    self._show_native_menu()
             elif msg == WM_CLIPBOARDUPDATE:
                 self.events.put(("clip_update",))
             elif msg == WM_HOTKEY:
@@ -742,6 +755,30 @@ class TrayThread(threading.Thread):
         except Exception:
             pass
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _show_native_menu(self):
+        """Native Windows popup menu. Tk popup menus cannot grab the mouse
+        when triggered from the tray of an app whose root window is hidden."""
+        try:
+            hmenu = user32.CreatePopupMenu()
+            user32.AppendMenuW(hmenu, MF_STRING, MENU_OPEN, f"Open history  ({hotkey_label()})")
+            user32.AppendMenuW(hmenu, MF_STRING, MENU_HOTKEY, "Change hotkey…")
+            user32.AppendMenuW(hmenu, MF_STRING, MENU_CLEAR, "Clear all history…")
+            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(hmenu, MF_STRING, MENU_EXIT, f"Exit {APP_NAME}")
+            user32.SetForegroundWindow(self.hwnd)
+            pt = W.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            log("tray menu shown")
+            cmd = user32.TrackPopupMenu(hmenu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                        pt.x, pt.y, 0, self.hwnd, None)
+            user32.PostMessageW(self.hwnd, 0x0000, 0, 0)  # WM_NULL, required afterwards
+            user32.DestroyMenu(hmenu)
+            log(f"tray menu result: {cmd}")
+            if cmd:
+                self.events.put(("menu_cmd", int(cmd)))
+        except Exception:
+            log("tray menu failed")
 
     def run(self):
         self.tid = kernel32.GetCurrentThreadId()
@@ -1303,12 +1340,22 @@ class App:
             self.picker.toggle()
         elif name == "tray_click":
             self.picker.open()
-        elif name == "tray_menu":
-            self._show_menu()
+        elif name == "menu_cmd":
+            self._on_menu_cmd(ev[1])
         elif name == "clip_update":
             self._poll_clipboard()
         elif name == "hotkey_result":
             self._on_hotkey_result(ev[1], ev[2], ev[3])
+
+    def _on_menu_cmd(self, cid):
+        if cid == MENU_OPEN:
+            self.picker.open()
+        elif cid == MENU_HOTKEY:
+            self.open_hotkey_dialog()
+        elif cid == MENU_CLEAR:
+            self.clear_all()
+        elif cid == MENU_EXIT:
+            self.shutdown()
 
     # -- hotkey fallback (only if RegisterHotKey failed) --
     def _fb_loop(self):
@@ -1515,21 +1562,6 @@ class App:
         nid.uFlags = NIF_TIP
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
-    def _show_menu(self):
-        m = tk.Menu(self.root, tearoff=0)
-        m.add_command(label=f"Open history  ({hotkey_label()})", command=self.picker.open)
-        m.add_command(label="Change hotkey…", command=self.open_hotkey_dialog)
-        m.add_separator()
-        m.add_command(label="Clear all history…", command=self.clear_all)
-        m.add_separator()
-        m.add_command(label=f"Exit {APP_NAME}", command=self.shutdown)
-        pt = W.POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
-        try:
-            m.tk_popup(pt.x, pt.y)
-        finally:
-            m.grab_release()
-
     def toast(self, text):
         t = tk.Toplevel(self.root)
         t.overrideredirect(True)
@@ -1598,6 +1630,13 @@ def main():
         app.root.after(2000, app.picker.open)
         app.root.after(2800, app.picker._test_select_image)
         app.root.after(3800, app.picker.open_preview)
+    if "--test-menu" in sys.argv:
+        def _fire_menu():
+            hwnd = app.tray.hwnd
+            if hwnd:
+                user32.PostMessageW(hwnd, WM_TRAY, 0, WM_RBUTTONUP)
+                log("test: posted WM_RBUTTONUP to tray window")
+        app.root.after(3000, _fire_menu)
     if "--quit-after" in sys.argv:
         try:
             ms = int(sys.argv[sys.argv.index("--quit-after") + 1]) * 1000
