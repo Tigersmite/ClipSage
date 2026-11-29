@@ -4,6 +4,24 @@
 
 A tiny clipboard history manager for Windows — **one file, zero dependencies**.
 
+<p align="center">
+  <img src="docs/demo.gif" width="860" alt="ClipSage demo: press Ctrl+backtick, the history popup opens, type to filter, Enter pastes the selected clip into the app you were using">
+</p>
+
+<p align="center"><i>Copy → <b>Ctrl + &#96;</b> → type to filter → <b>Enter</b> pastes into the app you were using.</i></p>
+
+## Download
+
+**[⬇ Get ClipSage.exe — latest release](../../releases/latest)** · no Python needed · no installer · ~11 MB
+Double-click it; ClipSage lives in your tray from then on.
+
+Prefer source? It is one file: `pythonw clipse.py` (Python 3.8+ with tkinter).
+
+> The exe is built from this repository by GitHub Actions — see
+> [.github/workflows/build-exe.yml](.github/workflows/build-exe.yml).
+> Windows SmartScreen may warn about an unsigned app: click **More info → Run anyway**.
+> Or skip the exe entirely and read every line of `clipse.py` yourself.
+
 ## Why it exists
 
 You copy something, get distracted, copy something else — and the first one
