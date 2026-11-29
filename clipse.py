@@ -23,6 +23,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import zlib
 
 import ctypes
@@ -36,7 +37,7 @@ except ImportError:  # python installed without Tcl/Tk
     messagebox = None
 
 APP_NAME = "ClipSage"
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 # ------------------------------------------------------------------- config --
 HOTKEY_MODS = ("ctrl",)         # default hotkey modifiers ("win"/"ctrl"/"alt"/"shift")
@@ -506,8 +507,10 @@ def save_history(history):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(history[:MAX_ENTRIES], f, ensure_ascii=False)
         os.replace(tmp, HISTORY_FILE)
-    except OSError:
-        pass
+    except Exception as e:
+        # UnicodeEncodeError etc. (lone surrogates in copied text) must never
+        # take the app down: the caller's event loop depends on this returning.
+        log(f"save_history failed: {e}")
 
 
 # ------------------------------------------------------------- icon (runtime) --
@@ -618,11 +621,15 @@ def get_clipboard_dib():
 
 
 def parse_dib_header(dib):
-    """(width, height, bpp) for a BI_RGB 24/32bpp DIB, else None."""
+    """(width, height, bpp) for a 24/32bpp BI_RGB or 32bpp BI_BITFIELDS DIB."""
     if len(dib) < 40:
         return None
     hdr = BITMAPINFOHEADER.from_buffer_copy(dib[:40])
-    if hdr.biSize < 40 or hdr.biCompression != 0 or hdr.biBitCount not in (32, 24):
+    if hdr.biSize < 40 or hdr.biBitCount not in (32, 24):
+        return None
+    if hdr.biCompression == 3 and hdr.biBitCount != 32:
+        return None  # only 32bpp BI_BITFIELDS is handled
+    if hdr.biCompression not in (0, 3):
         return None
     return (hdr.biWidth, abs(hdr.biHeight), hdr.biBitCount)
 
@@ -644,24 +651,39 @@ def write_png(w, h, color_type, rows, path):
         f.write(_png_chunk(b"IEND", b""))
 
 
+def _mask_shift(mask):
+    return (mask & -mask).bit_length() - 1
+
+
 def dib_to_png(dib, path, max_width=640):
-    """Render a BI_RGB 24/32bpp DIB to a (downscaled) PNG thumbnail."""
+    """Render a 24/32bpp DIB (BI_RGB or 32bpp BI_BITFIELDS) to a PNG thumbnail.
+
+    Work is capped by the LONGER side, so pathological inputs (e.g. very tall
+    full-page screenshots) can never lock the UI in a huge pixel loop."""
     hdr = BITMAPINFOHEADER.from_buffer_copy(dib[:40])
     w, h_raw, bpp = hdr.biWidth, hdr.biHeight, hdr.biBitCount
-    if hdr.biCompression != 0 or bpp not in (32, 24):
+    comp = hdr.biCompression
+    if bpp not in (32, 24) or (comp == 3 and bpp != 32) or comp not in (0, 3):
         raise ValueError("unsupported DIB format")
     top_down = h_raw < 0
     h = abs(h_raw)
     offbits = hdr.biSize
+    rmask = gmask = bmask = None
+    if comp == 3:  # BI_BITFIELDS: three channel masks follow the header
+        if len(dib) < offbits + 12:
+            raise ValueError("truncated DIB")
+        rmask, gmask, bmask = struct.unpack_from("<III", dib, offbits)
+        offbits += 12
     stride = ((w * bpp + 31) // 32) * 4
     if len(dib) < offbits + stride * h:
         raise ValueError("truncated DIB")
-    if w > max_width:
-        scale = w / max_width
-        sw, sh = max_width, max(1, int(h / scale))
-    else:
-        scale, sw, sh = 1.0, w, h
+    longer = max(w, h)
+    scale = longer / max_width if longer > max_width else 1.0
+    sw, sh = max(1, int(w / scale)), max(1, int(h / scale))
     bpp_bytes = bpp // 8
+    rshift = _mask_shift(rmask) if rmask else 0
+    gshift = _mask_shift(gmask) if gmask else 0
+    bshift = _mask_shift(bmask) if bmask else 0
     rows = []
     for sy in range(sh):
         src_y = min(h - 1, int((sy + 0.5) * scale))
@@ -672,8 +694,16 @@ def dib_to_png(dib, path, max_width=640):
         for sx in range(sw):
             src_x = min(w - 1, int((sx + 0.5) * scale))
             o = row_off + src_x * bpp_bytes
-            b, g, r = dib[o], dib[o + 1], dib[o + 2]
-            out += bytes((r, g, b, dib[o + 3])) if bpp == 32 else bytes((r, g, b))
+            if rmask:
+                v = int.from_bytes(dib[o:o + 4], "little")
+                out += bytes(((v & rmask) >> rshift, (v & gmask) >> gshift,
+                              (v & bmask) >> bshift, 255))
+            elif bpp == 32:
+                b0, g0, r0 = dib[o], dib[o + 1], dib[o + 2]
+                out += bytes((r0, g0, b0, dib[o + 3]))
+            else:
+                b0, g0, r0 = dib[o], dib[o + 1], dib[o + 2]
+                out += bytes((r0, g0, b0))
         rows.append(bytes(out))
     write_png(sw, sh, 6 if bpp == 32 else 2, rows, path)
 
@@ -1304,6 +1334,7 @@ class App:
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
+        self.root.report_callback_exception = self._tk_error
         self.events = queue.Queue()
         self.history = load_history()
         self.last_seen = None
@@ -1318,6 +1349,9 @@ class App:
         self._fb_last = 0.0
         self._dead = False
 
+    def _tk_error(self, etype, value, tb):
+        log("TK CALLBACK ERROR: " + "".join(traceback.format_exception(etype, value, tb)))
+
     def start(self):
         self.tray.start()
         self.root.after(50, self._drain)
@@ -1325,14 +1359,25 @@ class App:
 
     # -- event plumbing (main thread only) --
     def _drain(self):
+        # finally: the loop must ALWAYS re-arm itself — a stray exception in
+        # one handler used to kill the whole event pipeline (app looked
+        # frozen: hotkey/captures dead while the process stayed alive).
         try:
-            while True:
-                self._handle(self.events.get_nowait())
-        except queue.Empty:
-            pass
-        self.root.after(50, self._drain)
+            try:
+                while True:
+                    self._handle(self.events.get_nowait())
+            except queue.Empty:
+                pass
+        finally:
+            self.root.after(50, self._drain)
 
     def _handle(self, ev):
+        try:
+            self._handle_inner(ev)
+        except Exception:
+            log("event handler failed: " + traceback.format_exc())
+
+    def _handle_inner(self, ev):
         name = ev[0]
         if name == "tray_ready":
             self._fb_active = not self.tray.hotkey_ok
@@ -1346,6 +1391,8 @@ class App:
             self._poll_clipboard()
         elif name == "hotkey_result":
             self._on_hotkey_result(ev[1], ev[2], ev[3])
+        elif name == "image_captured":
+            self._add_image_entry(ev[1])
 
     def _on_menu_cmd(self, cid):
         if cid == MENU_OPEN:
@@ -1394,8 +1441,15 @@ class App:
         if info is None:
             log("image capture skipped: unsupported DIB format")
             return True
-        w, h = info[:2]
         self.last_seen_image = digest
+        # Encode the thumbnail + write files on a worker thread: pixel loops
+        # and zlib must never block the UI thread (that was the freeze).
+        threading.Thread(target=self._save_image, args=(digest, dib, info),
+                         daemon=True, name="ClipSageImageSave").start()
+        return True
+
+    def _save_image(self, digest, dib, info):
+        w, h = info[:2]
         png_name = digest[:16] + ".png"
         dib_name = digest[:16] + ".dib"
         try:
@@ -1405,9 +1459,12 @@ class App:
                 f.write(dib)
         except Exception as e:
             log(f"image save failed: {e}")
-            return True
+            return
         entry = {"img": png_name, "dib": dib_name, "w": w, "h": h,
                  "sha": digest[:16], "ts": time.time()}
+        self.events.put(("image_captured", entry))
+
+    def _add_image_entry(self, entry):
         self.history[:] = [entry] + [e for e in self.history if e.get("sha") != entry["sha"]]
         removed = self.history[MAX_ENTRIES:]
         del self.history[MAX_ENTRIES:]
@@ -1415,8 +1472,7 @@ class App:
         save_history(self.history)
         if self.picker.is_open():
             self.picker.refilter()
-        log(f"image captured {w}x{h}")
-        return True
+        log(f"image captured {entry['w']}x{entry['h']}")
 
     def _poll_text(self):
         text = get_clipboard_text()
@@ -1592,6 +1648,9 @@ class App:
 # --------------------------------------------------------------------- main --
 
 def main():
+    def _crash_hook(etype, value, tb):
+        log("UNCAUGHT EXCEPTION: " + "".join(traceback.format_exception(etype, value, tb)))
+    sys.excepthook = _crash_hook
     user32.SetProcessDPIAware()
     kernel32.CreateMutexW(None, False, APP_NAME + "_singleton_v1")
     if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
@@ -1637,6 +1696,13 @@ def main():
                 user32.PostMessageW(hwnd, WM_TRAY, 0, WM_RBUTTONUP)
                 log("test: posted WM_RBUTTONUP to tray window")
         app.root.after(3000, _fire_menu)
+    if "--test-hotkey" in sys.argv:
+        def _fire_hk():
+            hwnd = app.tray.hwnd
+            if hwnd:
+                user32.PostMessageW(hwnd, WM_HOTKEY, HOTKEY_ID, 0)
+                log("test: posted WM_HOTKEY to tray window")
+        app.root.after(3000, _fire_hk)
     if "--quit-after" in sys.argv:
         try:
             ms = int(sys.argv[sys.argv.index("--quit-after") + 1]) * 1000
