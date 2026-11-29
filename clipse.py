@@ -37,7 +37,7 @@ except ImportError:  # python installed without Tcl/Tk
     messagebox = None
 
 APP_NAME = "ClipSage"
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 # ------------------------------------------------------------------- config --
 HOTKEY_MODS = ("ctrl",)         # default hotkey modifiers ("win"/"ctrl"/"alt"/"shift")
@@ -491,10 +491,21 @@ def load_history():
                 elif isinstance(e.get("img"), str) and isinstance(e.get("dib"), str):
                     png = os.path.join(IMAGES_DIR, e["img"])
                     dib = os.path.join(IMAGES_DIR, e["dib"])
-                    if os.path.isfile(png) and os.path.isfile(dib):
-                        out.append({"img": e["img"], "dib": e["dib"],
-                                    "w": int(e.get("w", 0)), "h": int(e.get("h", 0)),
-                                    "sha": e.get("sha", ""), "ts": float(e.get("ts", 0))})
+                    if not os.path.isfile(dib):
+                        log(f"load_history: dropping image entry, .dib missing: {e['dib']}")
+                        continue
+                    if not os.path.isfile(png):
+                        # Self-heal: regenerate a missing thumbnail from the DIB.
+                        try:
+                            with open(dib, "rb") as f:
+                                dib_to_png(f.read(), png)
+                            log(f"load_history: regenerated missing thumbnail {e['img']}")
+                        except Exception as ex:
+                            log(f"load_history: could not regenerate {e['img']}: {ex}")
+                            continue
+                    out.append({"img": e["img"], "dib": e["dib"],
+                                "w": int(e.get("w", 0)), "h": int(e.get("h", 0)),
+                                "sha": e.get("sha", ""), "ts": float(e.get("ts", 0))})
             return out[:MAX_ENTRIES]
     except (OSError, ValueError):
         pass
@@ -1454,9 +1465,17 @@ class App:
         dib_name = digest[:16] + ".dib"
         try:
             os.makedirs(IMAGES_DIR, exist_ok=True)
-            dib_to_png(dib, os.path.join(IMAGES_DIR, png_name))
-            with open(os.path.join(IMAGES_DIR, dib_name), "wb") as f:
+            # Write atomically (tmp + replace) so a crash mid-write can never
+            # leave a half-written file that makes the entry unloadable.
+            # The DIB is the source of truth and is written FIRST; the PNG is
+            # derivable from it (load_history self-heals missing thumbnails).
+            dib_path = os.path.join(IMAGES_DIR, dib_name)
+            with open(dib_path + ".tmp", "wb") as f:
                 f.write(dib)
+            os.replace(dib_path + ".tmp", dib_path)
+            png_path = os.path.join(IMAGES_DIR, png_name)
+            dib_to_png(dib, png_path + ".tmp")
+            os.replace(png_path + ".tmp", png_path)
         except Exception as e:
             log(f"image save failed: {e}")
             return
@@ -1486,7 +1505,7 @@ class App:
             return
         self.last_seen = text
         self.history[:] = [{"t": text, "ts": time.time()}] + \
-            [e for e in self.history if e["t"] != text]
+            [e for e in self.history if e.get("t") != text]
         removed = self.history[MAX_ENTRIES:]
         del self.history[MAX_ENTRIES:]
         self._cleanup_entries(removed)
