@@ -5,7 +5,7 @@
 A tiny clipboard history manager for Windows — **one file, zero dependencies**.
 
 <p align="center">
-  <img src="docs/demo.gif" width="860" alt="ClipSage demo: press Ctrl+backtick, the history popup opens, type to filter, Enter pastes the selected clip into the app you were using">
+  <img src="demo.gif" width="860" alt="ClipSage demo: press Ctrl+backtick, the history popup opens, type to filter, Enter pastes the selected clip into the app you were using">
 </p>
 
 <p align="center"><i>Copy → <b>Ctrl + &#96;</b> → type to filter → <b>Enter</b> pastes into the app you were using.</i></p>
@@ -90,8 +90,8 @@ Built for researchers, writers, and anyone whose day is copy → paste → repea
 ## Quick start
 
 ```bash
-git clone https://github.com/<you>/clipse.git
-cd clipse
+git clone https://github.com/Tigersmite/ClipSage.git
+cd ClipSage
 pythonw clipse.py          # runs in the background (tray icon)
 ```
 
